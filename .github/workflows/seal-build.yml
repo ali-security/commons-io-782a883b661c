@@ -1,0 +1,138 @@
+name: seal-build
+
+# Upstream (Apache Commons IO 2.0.1) has no GitHub Actions CI; this workflow
+# reproduces the project's own Maven build (pom.xml, parent commons-parent 15):
+#   mvn package  -> target/commons-io-2.0.1.jar, running the surefire suite
+#                   (**/*Test*, forkMode=pertest, -Xmx25M) on the way.
+# The release jar's manifest records Build-Jdk 1.5.0_22, so the build runs on
+# Sun JDK 1.5.0_22. Maven 3.0.5 is the newest Maven that still runs on Java 5.
+# JDK 5 cannot speak TLS 1.2, so Maven resolves Central through a local
+# nginx HTTP->HTTPS proxy.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Comma-separated surefire -Dtest selector (test class names); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK 1.5 and Maven 3.0.5
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tools/jdk1.5.0_22
+            ~/tools/apache-maven-3.0.5
+          key: ${{ runner.os }}-${{ runner.arch }}-jdk1.5.0_22-maven-3.0.5
+
+      - name: Install Sun JDK 1.5.0_22 and Maven 3.0.5
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          curl -fsSL -o jdk.bin https://archive.org/download/jdk-1_5_0_22-linux-i586/jdk-1_5_0_22-linux-amd64.bin
+          md5sum jdk.bin
+          chmod +x jdk.bin
+          sh ./jdk.bin < <(yes yes) > /dev/null
+          rm -f jdk.bin
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.0.5/binaries/apache-maven-3.0.5-bin.tar.gz | tar -xz -C "$HOME/tools"
+
+      - name: Put JDK 1.5 and Maven on PATH
+        shell: bash
+        run: |
+          echo "JAVA_HOME=$HOME/tools/jdk1.5.0_22" >> "$GITHUB_ENV"
+          echo "$HOME/tools/jdk1.5.0_22/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tools/apache-maven-3.0.5/bin" >> "$GITHUB_PATH"
+
+      - name: Proxy Maven Central over plain HTTP for JDK 1.5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v nginx >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq nginx; }
+          sudo tee /etc/nginx/conf.d/maven-central.conf > /dev/null <<'EOF'
+          server {
+            listen 127.0.0.1:8081;
+            location / {
+              proxy_pass https://repo.maven.apache.org/;
+              proxy_set_header Host repo.maven.apache.org;
+              proxy_ssl_server_name on;
+            }
+          }
+          EOF
+          sudo nginx -t
+          sudo systemctl restart nginx || sudo nginx
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-proxy</id>
+                <mirrorOf>*</mirrorOf>
+                <url>http://127.0.0.1:8081/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          curl -fsS -o /dev/null -w '%{http_code} central via proxy\n' http://127.0.0.1:8081/maven2/junit/junit/4.8.2/junit-4.8.2.pom
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-m2-${{ hashFiles('pom.xml') }}
+
+      - name: Show toolchain
+        run: |
+          java -version
+          mvn -version
+
+      - name: Build and test (mvn package)
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            mvn -B clean package -Dtest="$TEST_FILTER" -DfailIfNoTests=false
+          else
+            mvn -B clean package
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - target/surefire-reports <<'EOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob(sys.argv[1] + "/TEST-*.xml")):
+              s = ET.parse(f).getroot()
+              t, fl, e = int(s.get("tests", 0)), int(s.get("failures", 0)), int(s.get("errors", 0))
+              sk = int(s.get("skipped", 0) or 0)
+              tot += t; fail += fl; err += e; skip += sk
+              for tc in s.findall("testcase"):
+                  node = tc.find("skipped")
+                  if node is not None:
+                      skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), node.get("message") or "no reason given by runner"))
+          for line in skipped:
+              print("SKIPPED " + line)
+          print("TOTAL: suites=%d tests=%d passed=%d failures=%d errors=%d skipped=%d"
+                % (len(glob.glob(sys.argv[1] + "/TEST-*.xml")), tot, tot - fail - err - skip, fail, err, skip))
+          EOF
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jar
+          path: target/commons-io-2.0.1.jar
+          if-no-files-found: error
